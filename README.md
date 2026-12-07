@@ -45,14 +45,18 @@ Setelah deploy:
 Tidak ada tombol Admin di public.
 
 ## Status pesan dan balasan email
-Dashboard admin menampilkan status **Pending**, **Terkonfirmasi**, dan **Dibatalkan**. Untuk mengirim balasan, tulis jawaban pada pesan lalu klik **Konfirmasi & kirim email**. Email dikirim ke alamat yang dicantumkan pengirim melalui Resend, dan status menjadi terkonfirmasi setelah email berhasil dikirim.
+Dashboard admin menampilkan status **Pending**, **Terkonfirmasi**, dan **Dibatalkan**. Pesan dari formulir kontak otomatis masuk ke tabel `messages` dan tampil di inbox admin. Untuk membalas, tulis jawaban lalu klik **Konfirmasi & kirim email**. Balasan dikirim melalui Gmail API dari akun Gmail Anda; status menjadi terkonfirmasi setelah Gmail menerima email.
 
-1. Verifikasi domain pengirim di Resend.
-2. Deploy fungsi Supabase dari root repository menggunakan Supabase CLI:
+1. Di Google Cloud Console, buat/pilih project dan aktifkan **Gmail API**.
+2. Siapkan OAuth consent screen dan OAuth client. Minta scope `https://www.googleapis.com/auth/gmail.send`, lalu buat refresh token dengan akses offline untuk akun Gmail pengirim. Jika consent screen berstatus Testing, refresh token dapat kedaluwarsa setelah 7 hari; gunakan konfigurasi Production atau Google Workspace Internal sesuai kebutuhan.
+3. Pastikan `GMAIL_SENDER_EMAIL` adalah akun Gmail yang memberikan izin OAuth (atau alamat alias yang sudah disiapkan sebagai **Send mail as** di Gmail).
+4. Simpan kredensial hanya sebagai Supabase secrets, jangan di `config.js` atau repository:
+   ```sh
+   supabase secrets set GMAIL_CLIENT_ID=... GMAIL_CLIENT_SECRET=... GMAIL_REFRESH_TOKEN=... GMAIL_SENDER_EMAIL=... GMAIL_SENDER_NAME="Muhammad Jundi"
+   ```
+5. Deploy fungsi Supabase dari root repository:
    `supabase functions deploy send-message-reply`
-3. Simpan secret di project Supabase (jangan di `config.js`):
-   `supabase secrets set RESEND_API_KEY=re_... MAIL_FROM="Muhammad Jundi <balasan@domain-terverifikasi.com>"`
-4. Jalankan ulang `supabase.sql` di SQL Editor Supabase agar kolom status dan kebijakan admin tersedia.
+6. Jalankan `supabase.sql` di SQL Editor Supabase agar tabel, kolom status, dan kebijakan admin tersedia.
 
 Untuk tindakan **Pending** dan **Batalkan**, dashboard memperbarui status tanpa mengirim email. Jika pengiriman gagal, status tidak akan ditandai terkonfirmasi.
 

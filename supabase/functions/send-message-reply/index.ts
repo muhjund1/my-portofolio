@@ -21,10 +21,16 @@ Deno.serve(async (request) => {
 
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
   const anonKey = Deno.env.get("SUPABASE_ANON_KEY") || Deno.env.get("SUPABASE_PUBLISHABLE_KEY");
-  const resendApiKey = Deno.env.get("RESEND_API_KEY");
-  const mailFrom = Deno.env.get("MAIL_FROM");
-  if (!supabaseUrl || !anonKey || !resendApiKey || !mailFrom) {
+  const gmailClientId = Deno.env.get("GMAIL_CLIENT_ID");
+  const gmailClientSecret = Deno.env.get("GMAIL_CLIENT_SECRET");
+  const gmailRefreshToken = Deno.env.get("GMAIL_REFRESH_TOKEN");
+  const gmailSenderEmail = Deno.env.get("GMAIL_SENDER_EMAIL");
+  const gmailSenderName = Deno.env.get("GMAIL_SENDER_NAME") || "Muhammad Jundi";
+  if (!supabaseUrl || !anonKey || !gmailClientId || !gmailClientSecret || !gmailRefreshToken || !gmailSenderEmail) {
     return jsonResponse({ error: "Konfigurasi server belum lengkap." }, 500);
+  }
+  if (!isValidEmail(gmailSenderEmail)) {
+    return jsonResponse({ error: "Alamat pengirim Gmail tidak valid." }, 500);
   }
 
   let payload: { messageId?: unknown; reply?: unknown };
@@ -74,32 +80,51 @@ Deno.serve(async (request) => {
   if (!message) {
     return jsonResponse({ error: "Pesan tidak ditemukan." }, 404);
   }
+  if (!isValidEmail(message.email)) {
+    return jsonResponse({ error: "Alamat email penerima tidak valid." }, 422);
+  }
 
-  const encoder = new TextEncoder();
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    encoder.encode(`${messageId}:${reply}`),
-  );
-  const idempotencyKey = `message-reply-${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
-  const emailResponse = await fetch("https://api.resend.com/emails", {
+  const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${resendApiKey}`,
-      "Content-Type": "application/json",
-      "Idempotency-Key": idempotencyKey,
-    },
-    body: JSON.stringify({
-      from: mailFrom,
-      to: [message.email],
-      reply_to: message.email,
-      subject: `Re: ${message.subject || "Pesan dari portfolio"}`,
-      text: `Halo ${message.name},\n\n${reply}\n\nSalam,\nMuhammad Jundi`,
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: gmailClientId,
+      client_secret: gmailClientSecret,
+      refresh_token: gmailRefreshToken,
+      grant_type: "refresh_token",
     }),
   });
+  if (!tokenResponse.ok) {
+    console.error("Gmail OAuth token request failed:", tokenResponse.status);
+    return jsonResponse({ error: "Gagal mengautentikasi ke Gmail. Periksa OAuth client dan refresh token." }, 502);
+  }
+  const tokenPayload = await tokenResponse.json().catch(() => null);
+  if (typeof tokenPayload?.access_token !== "string") {
+    console.error("Gmail OAuth response did not contain an access token.");
+    return jsonResponse({ error: "Gmail tidak memberikan access token yang valid." }, 502);
+  }
+
+  const subject = `Re: ${message.subject || "Pesan dari portfolio"}`;
+  const body = `Halo ${message.name},\n\n${reply}\n\nSalam,\n${gmailSenderName}`;
+  const rawMessage = createRawEmail({
+    fromName: gmailSenderName,
+    fromEmail: gmailSenderEmail,
+    to: message.email,
+    replyTo: message.email,
+    subject,
+    body,
+  });
+  const emailResponse = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${tokenPayload.access_token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ raw: rawMessage }),
+  });
   if (!emailResponse.ok) {
-    const detail = await emailResponse.text();
-    console.error("Resend email request failed:", emailResponse.status, detail);
-    return jsonResponse({ error: "Email gagal dikirim. Periksa konfigurasi Resend dan domain pengirim." }, 502);
+    console.error("Gmail API send request failed:", emailResponse.status);
+    return jsonResponse({ error: "Email gagal dikirim. Periksa Gmail API dan izin akun pengirim." }, 502);
   }
 
   const { error: updateError } = await userClient
@@ -119,4 +144,69 @@ function jsonResponse(body: Record<string, unknown>, status: number) {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
+}
+
+function isValidEmail(value: string) {
+  return /^[^\s<>@]+@[^\s<>@]+\.[^\s<>@]+$/.test(value);
+}
+
+function createRawEmail({
+  fromName,
+  fromEmail,
+  to,
+  replyTo,
+  subject,
+  body,
+}: {
+  fromName: string;
+  fromEmail: string;
+  to: string;
+  replyTo: string;
+  subject: string;
+  body: string;
+}) {
+  const safeSubject = subject.replace(/[\r\n]+/g, " ").trim();
+  const safeFromName = fromName.replace(/[\r\n]+/g, " ").trim();
+  const mime = [
+    `From: ${encodeMimeHeader(safeFromName)} <${fromEmail}>`,
+    `To: ${to}`,
+    `Reply-To: ${replyTo}`,
+    `Subject: ${encodeMimeHeader(safeSubject)}`,
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=UTF-8",
+    "Content-Transfer-Encoding: base64",
+    "",
+    wrapBase64(encodeBase64(new TextEncoder().encode(body.replace(/\r?\n/g, "\r\n")))),
+  ].join("\r\n");
+  return encodeBase64(new TextEncoder().encode(mime))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+function encodeMimeHeader(value: string) {
+  const chunks: Uint8Array[] = [];
+  let chunk: number[] = [];
+  for (const character of value) {
+    const bytes = new TextEncoder().encode(character);
+    if (chunk.length + bytes.length > 42) {
+      chunks.push(new Uint8Array(chunk));
+      chunk = [];
+    }
+    chunk.push(...bytes);
+  }
+  if (chunk.length) chunks.push(new Uint8Array(chunk));
+  return chunks.map((bytes) => `=?UTF-8?B?${encodeBase64(bytes)}?=`).join("\r\n ");
+}
+
+function encodeBase64(bytes: Uint8Array) {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+function wrapBase64(value: string) {
+  return value.match(/.{1,76}/g)?.join("\r\n") || "";
 }
